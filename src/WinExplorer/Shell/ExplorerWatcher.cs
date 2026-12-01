@@ -82,6 +82,11 @@ internal sealed class ExplorerWatcher : IDisposable
     private System.Threading.Timer? _healthTimer;
     private int _healthRunning;
 
+    /// <summary>Active-tab baselines for spotting user-performed tab switches.</summary>
+    private readonly ActiveTabTracker _activeTabs = new();
+    private System.Threading.Timer? _tabSwitchTimer;
+    private int _tabSwitchRunning;
+
     private long _startedAt;
     private bool _started;
     private bool _disposed;
@@ -91,6 +96,9 @@ internal sealed class ExplorerWatcher : IDisposable
 
     /// <summary>How long a user-created tab may wait for its folder before the duplicate check gives up.</summary>
     private const int PendingDedupeTimeoutMs = 10000;
+
+    /// <summary>How often windows are checked for a tab switch the engine did not perform.</summary>
+    private const int TabSwitchPollMs = 300;
 
     public ExplorerWatcher(Logger log, SettingsStore settings, TabHistory history)
     {
@@ -127,6 +135,8 @@ internal sealed class ExplorerWatcher : IDisposable
         await _hookSta.RunAsync(InstallWindowHook).ConfigureAwait(false);
 
         _healthTimer = new System.Threading.Timer(_ => HealthCheck(), null, 5000, 5000);
+        _tabSwitchTimer = new System.Threading.Timer(_ => PollActiveTabs(), null,
+            TabSwitchPollMs, TabSwitchPollMs);
         _log.Info("Explorer watcher started.");
     }
 
@@ -138,6 +148,9 @@ internal sealed class ExplorerWatcher : IDisposable
 
         _healthTimer?.Dispose();
         _healthTimer = null;
+
+        _tabSwitchTimer?.Dispose();
+        _tabSwitchTimer = null;
 
         try
         {
@@ -666,9 +679,11 @@ internal sealed class ExplorerWatcher : IDisposable
             int siblings;
             lock (_gate)
             {
+                // A tracked sibling whose tab handle never came back still proves the
+                // window already had a tab; only a known-dead handle is not evidence.
                 siblings = _entries.Count(e => e.FrameHandle == frame &&
                                                !ReferenceEquals(e, entry) &&
-                                               e.TabHandle != 0 && NativeMethods.IsWindow(e.TabHandle));
+                                               (e.TabHandle == 0 || NativeMethods.IsWindow(e.TabHandle)));
             }
 
             var userTab = frameTabs.Count > 1 || siblings > 0;
@@ -859,7 +874,7 @@ internal sealed class ExplorerWatcher : IDisposable
                     entry.Folding = true;
                     NativeMethods.SendMessage(entry.TabHandle, NativeMethods.WM_COMMAND,
                         NativeMethods.ExplorerCommandCloseTab, 0);
-                    await SwitchToExistingTabAsync(existing.Value.Frame, existing.Value.Tab, desktop)
+                    await SwitchToExistingTabWithRetryAsync(existing.Value.Frame, existing.Value.Tab, desktop)
                         .ConfigureAwait(false);
                     _history.Forget(folder, desktop.Id);
                     _log.Info($"Closed a duplicate user-created tab for '{folder}' and switched to the existing tab.");
@@ -869,8 +884,13 @@ internal sealed class ExplorerWatcher : IDisposable
             else
             {
                 // The folder never showed up in time; the duplicate check runs again when
-                // the tab's navigation completes (see OnEntryNavigated).
+                // the tab's navigation completes (see OnEntryNavigated). That event may
+                // already have fired - Busy can outlive NavigateComplete2 - so schedule
+                // the retry here as well: whichever run finds the pending mark first does
+                // the check, the other one exits.
                 RememberPendingDedupe(entry.TabHandle);
+                var pending = entry;
+                _ = Task.Run(() => RecheckUserTabAsync(pending));
             }
 
             await SelectNewTabAsync(frame, entry.TabHandle).ConfigureAwait(false);
@@ -899,34 +919,60 @@ internal sealed class ExplorerWatcher : IDisposable
 
     /// <summary>
     /// One more duplicate check for a user-created tab whose folder was unknown when the
-    /// tab appeared: the navigation it was waiting for has now completed. If the folder is
-    /// already open the late tab is closed and the existing tab selected and refreshed -
-    /// the same treatment a fast tab gets in <see cref="HandleUserCreatedTabAsync"/>.
+    /// tab appeared: either the navigation it was waiting for has now completed or the
+    /// short retry fired. If the folder is already open the late tab is closed and the
+    /// existing tab selected and refreshed - the same treatment a fast tab gets in
+    /// <see cref="HandleUserCreatedTabAsync"/>. The pending mark, measured from the
+    /// tab's creation, bounds the whole retry loop.
     /// </summary>
     private async Task RecheckUserTabAsync(TabEntry entry)
     {
         try
         {
+            var tab = entry.TabHandle;
+            if (tab == 0 || !IsPendingDedupe(tab))
+                return;
+
+            if (IsEngineCreatedTab(tab) || entry.Folding || !NativeMethods.IsWindow(tab))
+            {
+                ClearPendingDedupe(tab);
+                return;
+            }
+
+            // Wait for the folder outside the open queue: a slow folder must not block
+            // unrelated opens while it settles.
+            var (settled, folder) = await WaitForSettledLocationAsync(entry, 1500)
+                .ConfigureAwait(false);
+            if (!settled || folder.Length == 0)
+            {
+                // Still moving (chained navigations): the pending mark stays - its
+                // timestamp is measured from the tab's creation, so the whole retry
+                // loop is bounded by the pending window - and the check is retried
+                // shortly instead of trusting the next NavigateComplete, which may
+                // already have fired.
+                if (IsPendingDedupe(tab))
+                {
+                    _ = Task.Run(async () =>
+                    {
+                        await Task.Delay(600).ConfigureAwait(false);
+                        await RecheckUserTabAsync(entry).ConfigureAwait(false);
+                    });
+                }
+                return;
+            }
+
             await _openLock.WaitAsync().ConfigureAwait(false);
             try
             {
-                var tab = entry.TabHandle;
-                if (tab == 0 || !IsPendingDedupe(tab))
+                // Another run may have finished the job while this one waited for the
+                // queue, and the user may have navigated the tab on in the meantime.
+                if (!IsPendingDedupe(tab))
                     return;
                 ClearPendingDedupe(tab);
 
-                if (IsEngineCreatedTab(tab) || entry.Folding || !NativeMethods.IsWindow(tab))
+                if (IsEngineCreatedTab(tab) || entry.Folding || !NativeMethods.IsWindow(tab) ||
+                    !string.Equals(entry.Location, folder, StringComparison.OrdinalIgnoreCase))
                     return;
-
-                var (settled, folder) = await WaitForSettledLocationAsync(entry, 1500)
-                    .ConfigureAwait(false);
-                if (!settled || folder.Length == 0)
-                {
-                    // Still moving (chained navigations): try again on the next one,
-                    // within the pending window.
-                    RememberPendingDedupe(tab);
-                    return;
-                }
 
                 var desktop = await CaptureDesktopScopeAsync(entry.FrameHandle).ConfigureAwait(false);
                 var existing = await FindExistingTabAsync(folder, desktop, excludeTab: tab).ConfigureAwait(false);
@@ -940,7 +986,7 @@ internal sealed class ExplorerWatcher : IDisposable
                 entry.Folding = true;
                 NativeMethods.SendMessage(tab, NativeMethods.WM_COMMAND,
                     NativeMethods.ExplorerCommandCloseTab, 0);
-                await SwitchToExistingTabAsync(existing.Value.Frame, existing.Value.Tab, desktop)
+                await SwitchToExistingTabWithRetryAsync(existing.Value.Frame, existing.Value.Tab, desktop)
                     .ConfigureAwait(false);
                 _history.Forget(folder, desktop.Id);
                 _log.Info($"Closed a duplicate user-created tab for '{folder}' (folder arrived late) and switched to the existing tab.");
@@ -1189,13 +1235,29 @@ internal sealed class ExplorerWatcher : IDisposable
             {
                 var existing = await FindExistingTabAsync(path, desktop, excludeFrame).ConfigureAwait(false);
                 if (existing is not null &&
-                    await SwitchToExistingTabAsync(existing.Value.Frame, existing.Value.Tab, desktop, activate)
-                        .ConfigureAwait(false))
+                    await SwitchToExistingTabWithRetryAsync(existing.Value.Frame, existing.Value.Tab,
+                        desktop, activate).ConfigureAwait(false))
                 {
                     _history.Forget(path, desktop.Id);
                     _log.Info($"Switched to the tab that already shows '{path}'.");
                     return new OpenResult(OpenOutcome.SwitchedToExistingTab, path,
                         existing.Value.Frame, existing.Value.Tab);
+                }
+
+                if (existing is not null)
+                {
+                    // The switch failed twice. Confirm the folder is really still open
+                    // before giving up: a tab closed (or moved to another desktop) in the
+                    // meantime must not block a fresh open, but a folder that is still
+                    // shown somewhere must never get a second copy.
+                    existing = await FindExistingTabAsync(path, desktop, excludeFrame)
+                        .ConfigureAwait(false);
+                    if (existing is not null)
+                    {
+                        _log.Warn($"'{path}' is already open but its tab could not be selected; not opening a duplicate.");
+                        return new OpenResult(OpenOutcome.Failed, path,
+                            Message: "That folder is already open, but its tab could not be brought to the front.");
+                    }
                 }
             }
 
@@ -1424,6 +1486,21 @@ internal sealed class ExplorerWatcher : IDisposable
     }
 
     /// <summary>
+    /// Tries the switch twice: an already-open folder must never end up with a second
+    /// copy just because the first attempt landed while the destination window was
+    /// still activating or the tab strip was mid-switch.
+    /// </summary>
+    private async Task<bool> SwitchToExistingTabWithRetryAsync(nint frame, nint tab,
+        ExplorerDesktopScope desktop, bool activate = true)
+    {
+        if (await SwitchToExistingTabAsync(frame, tab, desktop, activate).ConfigureAwait(false))
+            return true;
+
+        await Task.Delay(250).ConfigureAwait(false);
+        return await SwitchToExistingTabAsync(frame, tab, desktop, activate).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Refresh the actual folder view after selection has finished and its navigation is
     /// quiet. IWebBrowser2.Refresh alone can silently do nothing during a tab switch.
     /// </summary>
@@ -1454,6 +1531,8 @@ internal sealed class ExplorerWatcher : IDisposable
 
         if (!refreshed)
             _log.Warn($"Could not refresh Explorer tab 0x{tab:X} ('{entry.Location}').");
+        else
+            _activeTabs.MarkRefreshed(tab, Environment.TickCount64);
     }
 
     /// <summary>The tab that already shows this folder on the request's desktop, or null.</summary>
@@ -1463,10 +1542,14 @@ internal sealed class ExplorerWatcher : IDisposable
         List<TabEntry> snapshot;
         lock (_gate)
         {
+            // TabHandle == 0 and location == "" entries are kept: both are retried live
+            // below. Dropping them here would make a tab whose handle registration lost
+            // a race (or whose location was recorded as empty) invisible to duplicate
+            // detection - an already-open folder then always earned a second copy.
             snapshot = _entries
                 .Where(e => !e.Folding &&
-                            e.TabHandle != 0 && e.TabHandle != excludeTab &&
-                            e.FrameHandle != excludeFrame && e.Location.Length > 0)
+                            e.TabHandle != excludeTab &&
+                            e.FrameHandle != excludeFrame)
                 .ToList();
         }
 
@@ -1476,10 +1559,43 @@ internal sealed class ExplorerWatcher : IDisposable
         return await _sta.RunWithTimeoutAsync<(nint Frame, nint Tab)?>(() =>
         {
             // Query desktop membership live, not from the tab's registration time: the
-            // user may have moved its window in Task View. Apply the same filter to BOTH
-            // the fast textual pass and the PIDL-equivalence pass.
-            var candidates = snapshot.Where(e => !e.Folding && NativeMethods.IsWindow(e.TabHandle) &&
-                _desktops?.IsInScope(e.FrameHandle, desktop) == true).ToList();
+            // user may have moved its window in Task View.
+            var candidates = new List<TabEntry>();
+            foreach (var entry in snapshot)
+            {
+                if (entry.Folding || _desktops?.IsInScope(entry.FrameHandle, desktop) != true)
+                    continue;
+
+                // The tab window can appear after the ShellWindows entry registers.
+                if (entry.TabHandle == 0)
+                    entry.TabHandle = GetTabHandle(entry.Browser);
+
+                if (entry.TabHandle == excludeTab || entry.TabHandle == 0 ||
+                    !NativeMethods.IsWindow(entry.TabHandle))
+                    continue;
+
+                // Re-read the folder now: the location recorded at registration or at
+                // the last NavigateComplete can be empty or stale (a virtual folder
+                // whose Document was not ready), and matching against it is exactly how
+                // an already-open folder earned a duplicate tab. An empty read never
+                // clobbers a known location.
+                try
+                {
+                    var live = ReadLocation(entry.Browser);
+                    if (live.Length > 0)
+                    {
+                        entry.Location = live;
+                        entry.Name = ReadName(entry.Browser);
+                    }
+                }
+                catch
+                {
+                    // The tab may be mid-close; keep the last known location.
+                }
+
+                if (entry.Location.Length > 0)
+                    candidates.Add(entry);
+            }
 
             foreach (var entry in candidates)
             {
@@ -1492,8 +1608,9 @@ internal sealed class ExplorerWatcher : IDisposable
                 if (_comparer is not null && _comparer.IsEquivalent(entry.Location, path))
                     return (entry.FrameHandle, entry.TabHandle);
             }
+
             return null;
-        }, null, 3000).ConfigureAwait(false);
+        }, null, 4000).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -1857,6 +1974,73 @@ internal sealed class ExplorerWatcher : IDisposable
         finally
         {
             Interlocked.Exchange(ref _healthRunning, 0);
+        }
+    }
+
+    /// <summary>
+    /// Refreshes the folder of a tab the user switched to themselves (a click on the
+    /// tab strip, Ctrl+Tab, Ctrl+1..9): Explorer can leave a freshly activated view
+    /// empty until it is refreshed. Switches performed by the engine refresh through
+    /// <see cref="TabSwitcher"/> while the open queue is busy, so for those this poll
+    /// only updates the baseline. Runs on a timer thread.
+    /// </summary>
+    private void PollActiveTabs()
+    {
+        if (_disposed || !_started)
+            return;
+
+        if (Interlocked.Exchange(ref _tabSwitchRunning, 1) == 1)
+            return;
+
+        try
+        {
+            // Paused means "leave Explorer alone" - the baseline simply stays stale and
+            // the first switch after resuming is refreshed.
+            if (!Settings.Enabled)
+                return;
+
+            List<nint> frames;
+            lock (_gate)
+            {
+                frames = _entries
+                    .Where(e => !e.Folding && e.TabHandle != 0)
+                    .Select(e => e.FrameHandle)
+                    .Distinct()
+                    .ToList();
+            }
+
+            // The engine's own selection walks run under the open lock and refresh
+            // themselves; refreshing in the middle of a walk would fight it.
+            var engineBusy = _openLock.CurrentCount == 0;
+            var now = Environment.TickCount64;
+
+            foreach (var frame in frames)
+            {
+                var active = ExplorerWindows.GetActiveTab(frame);
+                if (active == 0 || !_activeTabs.Observe(frame, active))
+                    continue;
+
+                if (engineBusy || !_activeTabs.ShouldRefresh(active, now) ||
+                    FindEntryByTab(active) is null)
+                    continue;
+
+                var tab = active;
+                _ = Task.Run(async () =>
+                {
+                    try { await RefreshTabAsync(tab).ConfigureAwait(false); }
+                    catch { /* a closing Explorer must not kill the poll */ }
+                });
+            }
+
+            _activeTabs.Prune(frames);
+        }
+        catch (Exception ex)
+        {
+            _log.Debug($"Tab switch poll failed: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _tabSwitchRunning, 0);
         }
     }
 

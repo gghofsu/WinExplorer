@@ -49,7 +49,7 @@ navigates the current tab (Ctrl+double-click opens Explorer's own new tab, as al
 | **New windows become tabs** | Any folder that would open a new Explorer window — the desktop, Start, the taskbar, Win+E, a file dialog, another app, the context menu, the command line — lands as a tab in the window you already have. |
 | **No accidental duplicates** | Opening a folder that is already shown in a tab switches to that tab — refreshed, and with its window brought forward — instead of creating a second copy. |
 | **Invisible merge** | The surplus window is cloaked by DWM before it is ever painted (from a hook thread that does nothing else), so folding a window into a tab happens without anything flashing on screen. |
-| **Switches are fresh** | Reopening an existing folder restores/activates its window, selects its tab, waits for navigation to settle, then refreshes the actual folder view (like F5). This also refreshes a tab that was already selected. |
+| **Switches are fresh** | Reopening an existing folder restores/activates its window, selects its tab, waits for navigation to settle, then refreshes the actual folder view (like F5). This also refreshes a tab that was already selected — and every tab switch you make yourself (clicking the tab strip, Ctrl+Tab) is detected and refreshed the same way, so a switch never lands on an empty view. |
 | **Separate virtual desktops** | Each Windows virtual desktop has its own main Explorer window and duplicate detection. The first folder on Desktop 2 opens a window there, even if the same folder is open on Desktop 1; subsequent folders merge only within their own desktop. |
 | **New tabs come to the front** | A tab opened inside Explorer with Ctrl+T, a middle-click or "Open in new tab" is selected immediately; if its folder is already open — even when the folder only finishes loading afterwards — the duplicate tab closes and the existing tab is selected and refreshed. |
 | **Home / This PC / Desktop / Downloads first** | These four folders are always placed at the left of the tab strip, in that order (Home, This PC, Desktop, Downloads), in front of every other tab — the way Explorer's own windows start at Home. This also applies when one of them is opened as a new tab inside the current window. |
@@ -73,6 +73,7 @@ The whole app is built around one decision table:
 | Double-click a folder *inside* Explorer | — | Explorer's own behaviour: navigates the current tab |
 | Ctrl+T, middle-click or "Open in new tab" inside Explorer | no | new tab, brought to the front; a special folder moves left |
 | Ctrl+T, middle-click or "Open in new tab" inside Explorer | yes | close the redundant new tab and switch to the existing tab (refreshed) |
+| Switch to a tab yourself (click, Ctrl+Tab, Ctrl+1..9) | — | the newly shown tab refreshes automatically, never an empty view |
 | Duplicate shortcut (`Alt+Shift+D`) | any | new tab with the same folder |
 | `--new-tab` / `--new-window` | any | always new tab / new window |
 | **Ctrl+Shift** held while the folder opens | any | plain Windows behaviour: a real, separate window |
