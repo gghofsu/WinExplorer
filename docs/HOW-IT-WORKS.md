@@ -189,6 +189,21 @@ switching can silently do nothing. It remains a fallback when the shell does not
 view; failed refreshes are logged instead of silently reported as successful. Opening a
 tab that was already active still follows the refresh path.
 
+Before the matching runs, every candidate's folder is re-read from its live browser
+object and its tab handle is retried when the registration lost that race — a location
+recorded as empty or stale (a virtual folder whose `Document` was not ready) must not
+hide an already-open folder. If a switch still cannot select the matched tab, it is
+retried once and then fails with a clear message instead of opening a second copy; only
+a folder that went away in the meantime (closed, or moved to another desktop) opens anew.
+
+Switches you make yourself are covered by the same settle-then-refresh treatment: a
+300 ms poll compares each window's active tab against the last one it saw, and a tab
+that became active without the engine's involvement (a click on the tab strip,
+Ctrl+Tab, Ctrl+1..9) is refreshed. The poll never refreshes while the open queue is
+busy with one of its own selection walks (those refresh through `TabSwitcher`), and a
+tab is left alone for a short cooldown after its last refresh, so one switch produces
+exactly one refresh.
+
 ### Tabs the user creates inside a window
 
 `WindowRegistered` also fires for a tab added to an *existing* window — Ctrl+T, a
@@ -203,8 +218,10 @@ touches:
 - if its folder is already shown in a tracked tab on the same desktop, the duplicate is closed
   and the existing tab (and its window) is selected **and refreshed**;
 - when the folder does not arrive in time, the duplicate check is **retried the moment the
-  tab's navigation completes** (within ~10 s), so a slow folder still switches instead of
-  duplicating;
+  tab's navigation completes and then every ~600 ms within ~10 s** (the completion event
+  can already have fired while `Busy` was still clearing, so the retry is also scheduled
+  directly — whichever run finds the pending mark first does the check), so a slow folder
+  still switches instead of duplicating;
 - otherwise the new tab is **brought to the front** (Explorer leaves middle-click tabs in
   the background), and a special folder is moved to its fixed place at the left (section 6).
 

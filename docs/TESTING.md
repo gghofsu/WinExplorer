@@ -20,6 +20,7 @@ dotnet test WinExplorer.sln -c Release
 | Forced new Explorer frames (including quoted, UNC and shell paths) | `ExplorerLaunchTests` |
 | Activate → confirm selection → refresh ordering (including `--no-activate`) | `TabSwitcherTests` |
 | Actual shell view refresh, wrong-tab protection and failed/unavailable COM services | `ShellViewRefresherTests` |
+| Spotting a user-performed tab switch (baseline, refresh cooldown, dead windows) | `ActiveTabTrackerTests` |
 | Settings round-trip, corrupt files, sanitising | `SettingsStoreTests` |
 | Folder name → path resolution (incl. `..` escapes, files, virtual folders) | `FolderResolutionTests` |
 
@@ -90,6 +91,9 @@ Preparation: start `WinExplorer.exe`, make sure the header says **Active**, and 
 - [ ] Change a folder on disk in another window, then open a folder that is already shown
       in a tab → the switched-to tab **refreshes** and shows the change (it is never left
       showing the listing from when it was last visited).
+- [ ] Switch to a tab yourself (click it, Ctrl+Tab, Ctrl+1..9), including a tab whose view
+      was showing empty → within half a second the folder refreshes by itself; no manual
+      F5, and no refresh storm when the engine switches tabs on its own.
 - [ ] `Alt+Shift+D` in Explorer → duplicate tab, as an explicit duplicate request.
 - [ ] `WinExplorer.exe --open "C:\Temp" --new-tab` → duplicate tab, as an explicit request.
 - [ ] Right-click a folder → *Open in new window* → a separate window, even with window
